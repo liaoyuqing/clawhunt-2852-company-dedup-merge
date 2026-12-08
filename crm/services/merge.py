@@ -4,7 +4,8 @@
 1. 按 id 升序 SELECT ... FOR UPDATE 锁定主记录与全部被合并记录（固定加锁顺序避免死锁）；
 2. 校验阻断条件（已合并 / uscc 冲突 / 会籍重叠），任一命中即抛 MergeError，事务不写入任何数据；
 3. 计算字段取值（field_choices > 主记录非空值 > 第一个非空值）；
-4. primary 联系人降级（被合并企业原有的 primary 降为 staff）；
+4. primary 联系人降级（合并后 primary 多于一位时，保留主记录原有的那一位，
+   主记录没有 primary 时按 contact.id 升序保留第一位，其余降为 staff）；
 5. 7 张关联表 company_id 改指主记录；
 6. 被合并记录写 merged_into_id + 软删除；
 7. 调用变更历史 record_change(action=merge) 桩。
@@ -362,6 +363,34 @@ def _validate_field_choices(field_choices: Mapping[str, uuid.UUID] | None) -> No
         )
 
 
+def _plan_primary_contacts(
+    session: Session,
+    *,
+    master_id: uuid.UUID,
+    duplicate_ids: Sequence[uuid.UUID],
+) -> tuple[uuid.UUID | None, list[uuid.UUID]]:
+    """决定合并后保留哪位 primary，返回 (保留的联系人 id, 需降为 staff 的 id 列表)。
+
+    规则：合并后 primary 总数 <= 1 时不降级；多于一位时保留主记录企业原有的
+    primary（主记录有多位时取 id 最小者），主记录没有 primary 时保留全部待合并
+    primary 中 id 最小的一位，其余降为 staff。
+    """
+    rows = session.execute(
+        select(Contact.id, Contact.company_id)
+        .where(
+            Contact.company_id.in_([master_id, *duplicate_ids]),
+            Contact.contact_level == "primary",
+            Contact.deleted_at.is_(None),
+        )
+        .order_by(Contact.id)
+    ).all()
+    if len(rows) <= 1:
+        return (rows[0].id if rows else None), []
+    master_primaries = [row.id for row in rows if row.company_id == master_id]
+    keeper = master_primaries[0] if master_primaries else rows[0].id
+    return keeper, [row.id for row in rows if row.id != keeper]
+
+
 def preview_merge(
     session: Session,
     *,
@@ -380,17 +409,8 @@ def preview_merge(
 
     rows = _count_rows_to_migrate(session, ids)
     blockers = _collect_blockers(session, records_sorted, [master_id, *ids])
-    primary_to_demote = int(
-        session.execute(
-            select(func.count())
-            .select_from(Contact)
-            .where(
-                Contact.company_id.in_(ids),
-                Contact.contact_level == "primary",
-                Contact.deleted_at.is_(None),
-            )
-        ).scalar_one()
-    )
+    _, primary_demote_ids = _plan_primary_contacts(session, master_id=master_id, duplicate_ids=ids)
+    primary_to_demote = len(primary_demote_ids)
     _, field_sources = _resolve_fields(records_sorted, master, field_choices)
 
     return {
@@ -443,18 +463,17 @@ def merge(
     resolved, sources = _resolve_fields(records_sorted, master, field_choices)
     expected_rows = _count_rows_to_migrate(session, ids)
 
-    # 1) primary 联系人降级：被合并企业原有的 primary 一律降为 staff。
+    # 1) primary 联系人降级：仅在合并后 primary 多于一位时执行；保留主记录原有的
+    #    那一位，主记录没有 primary 时按 contact.id 升序保留第一位，其余降为 staff。
+    keeper_id, demote_ids = _plan_primary_contacts(session, master_id=master.id, duplicate_ids=ids)
     demoted = 0
-    demote_result = session.execute(
-        update(Contact)
-        .where(
-            Contact.company_id.in_(ids),
-            Contact.contact_level == "primary",
-            Contact.deleted_at.is_(None),
+    if demote_ids:
+        demote_result = session.execute(
+            update(Contact)
+            .where(Contact.id.in_(demote_ids))
+            .values(contact_level="staff", updated_at=func.now())
         )
-        .values(contact_level="staff", updated_at=func.now())
-    )
-    demoted = int(demote_result.rowcount or 0)
+        demoted = int(demote_result.rowcount or 0)
 
     # 2) 7 张关联表 company_id 改指主记录。
     rows_migrated: dict[str, int] = {}

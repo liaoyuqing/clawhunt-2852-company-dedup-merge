@@ -24,7 +24,7 @@ crm/
   models/              Company + 7 张关联表
   audit.py             record_change 变更历史桩
 alembic/versions/0001_initial.py   初始表结构 + pg_trgm + 核心名 GIN 索引
-tests/                 53 个用例（含真并发）
+tests/                 56 个用例（含真并发）
 scripts/seed.py        演示数据（全部虚构）
 scripts/demo.py        依次调用 4 个接口并打印 JSON
 ```
@@ -131,7 +131,7 @@ companies.core_name 上有 GIN(gin_trgm_ops) 索引；Python 层再用纯函数 
 | 2 | 按 id 升序 SELECT ... FOR UPDATE 锁定主记录与全部从记录（固定加锁顺序防死锁） | _load_records(lock=True) |
 | 3 | 阻断校验：已合并/已删除、uscc 冲突、会籍重叠；任一命中 → 抛错，事务零写入 | _collect_blockers |
 | 4 | 字段取值：field_choices > 主记录非空值 > 按 id 升序第一个非空值 | _resolve_fields |
-| 5 | primary 联系人降级：从记录原有的 primary 一律降为 staff（主记录的保留） | UPDATE contacts |
+| 5 | primary 联系人**有条件的**降级：仅当合并后 primary 多于一位时才降级。保留主记录企业原有的那一位（主记录有多位时取 contact.id 最小者）；主记录没有 primary 时按 contact.id 升序保留第一位；其余降为 staff。合并后 primary 只有一位或没有时不降级 | _plan_primary_contacts + UPDATE contacts |
 | 6 | 7 张表 company_id 改指主记录：联系人、会籍、互动、线索、商机、合同、回款计划 | RELATED_MODELS |
 | 7 | 从记录写 merged_into_id + deleted_at 软删除 | Company |
 | 8 | 调用 record_change(action=merge) 记录变更历史（当前为空实现桩） | crm/audit.py |
@@ -151,6 +151,11 @@ companies.core_name 上有 GIN(gin_trgm_ops) 索引；Python 层再用纯函数 
 
 preview 与 merge 使用同一套校验与取值函数，差别只在于 preview 不加锁、不写库，
 因此「preview 预估行数 = 实际迁移行数」是结构性保证，并有测试断言。
+
+primary 联系人规则补充：降级的前提是「合并后会出现多名 primary」。若主记录与全部从记录中
+只有一位 primary，则不降级（修复前无条件降级会出现合并后企业零 primary 的情况）；
+出现多名时保留主记录原有的 primary，主记录没有 primary 时按 contact.id 升序保留第一位。
+preview 返回的 contacts_primary_to_demote 与实际降级数使用同一函数计算，二者一致。
 
 并发：两个请求同时合并同一从记录时，二者都要按升序对同一行取 FOR UPDATE；
 先提交者写 merged_into_id，后到者拿到锁后命中 CRM_MERGE_CONFLICT 并回滚，

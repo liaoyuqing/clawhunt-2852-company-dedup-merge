@@ -135,6 +135,76 @@ def test_merge_demotes_duplicate_primary_contacts(db, client):
     assert primaries == ["主记录主联系人"]
 
 
+def test_merge_keeps_single_duplicate_primary_when_master_has_none(db, client):
+    """主记录没有 primary、某个从记录只有一位 primary 时不降级，合并后仍有 1 位。"""
+    master = make_company(db, "华夏智联科技有限公司", company_id=MASTER_ID)
+    dup1 = make_company(db, "华夏智联（北京）股份有限公司", company_id=DUP1_ID)
+    dup2 = make_company(db, "华夏智联（上海）股份有限公司", company_id=DUP2_ID)
+    add_contact(db, dup1, "从记录唯一主联系人", level="primary")
+    add_contact(db, dup1, "从记录员工甲", level="staff")
+    add_contact(db, dup2, "从记录员工乙", level="staff")
+    db.commit()
+
+    response = client.post(
+        "/api/crm/companies/merge",
+        json={"master_id": str(MASTER_ID), "duplicate_ids": [str(DUP1_ID), str(DUP2_ID)], "confirm": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["demoted_primary_contacts"] == 0
+
+    db.expire_all()
+    contacts = db.execute(select(Contact).where(Contact.company_id == MASTER_ID)).scalars().all()
+    primaries = [item.name for item in contacts if item.contact_level == "primary"]
+    assert primaries == ["从记录唯一主联系人"]
+
+
+def test_merge_keeps_master_primary_when_duplicates_have_many(db, client):
+    """主记录有 primary、从记录有多名 primary 时，保留主记录原 primary，其余降 staff。"""
+    master = make_company(db, "华夏智联科技有限公司", company_id=MASTER_ID)
+    dup1 = make_company(db, "华夏智联（北京）股份有限公司", company_id=DUP1_ID)
+    dup2 = make_company(db, "华夏智联（上海）股份有限公司", company_id=DUP2_ID)
+    add_contact(db, master, "主记录原主联系人", level="primary")
+    add_contact(db, dup1, "从记录主联系人甲", level="primary")
+    add_contact(db, dup1, "从记录主联系人乙", level="primary")
+    add_contact(db, dup2, "从记录主联系人丙", level="primary")
+    db.commit()
+
+    response = client.post(
+        "/api/crm/companies/merge",
+        json={"master_id": str(MASTER_ID), "duplicate_ids": [str(DUP1_ID), str(DUP2_ID)], "confirm": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["demoted_primary_contacts"] == 3
+
+    db.expire_all()
+    contacts = db.execute(select(Contact).where(Contact.company_id == MASTER_ID)).scalars().all()
+    primaries = [item.name for item in contacts if item.contact_level == "primary"]
+    assert primaries == ["主记录原主联系人"]
+
+
+def test_merge_without_any_master_primary_keeps_lowest_contact_id(db, client):
+    """主记录与各从记录都没有 primary 之外的锚点时，按 contact.id 升序保留第一位。"""
+    make_company(db, "华夏智联科技有限公司", company_id=MASTER_ID)
+    dup1 = make_company(db, "华夏智联（北京）股份有限公司", company_id=DUP1_ID)
+    dup2 = make_company(db, "华夏智联（上海）股份有限公司", company_id=DUP2_ID)
+    first = add_contact(db, dup1, "候选主联系人甲", level="primary")
+    second = add_contact(db, dup2, "候选主联系人乙", level="primary")
+    expected = min(first, second, key=lambda item: item.id)
+    db.commit()
+
+    response = client.post(
+        "/api/crm/companies/merge",
+        json={"master_id": str(MASTER_ID), "duplicate_ids": [str(DUP1_ID), str(DUP2_ID)], "confirm": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["demoted_primary_contacts"] == 1
+
+    db.expire_all()
+    contacts = db.execute(select(Contact).where(Contact.company_id == MASTER_ID)).scalars().all()
+    primaries = [item.name for item in contacts if item.contact_level == "primary"]
+    assert primaries == [expected.name]
+
+
 def test_merge_requires_confirm_true(db, client):
     make_company(db, "华夏智联科技有限公司", company_id=MASTER_ID)
     make_company(db, "华夏智联（北京）股份有限公司", company_id=DUP1_ID)
